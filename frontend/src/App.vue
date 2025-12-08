@@ -119,6 +119,9 @@ const columnFilters = reactive({})
 const filterDrafts = reactive({})
 const filterSearchTerms = reactive({})
 const filterMenuOpen = ref('')
+const recordedSteps = ref([])
+const isRecording = ref(false)
+const isReplaying = ref(false)
 const selectedColumnLabel = computed(() => {
   const names = Array.from(selectedColumns.value)
   if (!names.length) {
@@ -134,6 +137,7 @@ const hasSelectedRows = computed(() => selectedRows.value.size > 0)
 const canUndo = computed(() => history.past.length > 1)
 const canRedo = computed(() => history.future.length > 0)
 const hasMultipleSheets = computed(() => sheetNames.value.length > 1)
+const hasRecordedSteps = computed(() => recordedSteps.value.length > 0)
 const handleGlobalPointerDown = (event) => {
   const target = event.target
   if (
@@ -359,6 +363,10 @@ function applyPayload(payload, resetHistory = false) {
   cellWarnings.value = []
   Object.keys(columnFilters).forEach((key) => delete columnFilters[key])
   filterMenuOpen.value = ''
+  if (resetHistory) {
+    recordedSteps.value = []
+    isRecording.value = false
+  }
   showErrorsOnly.value = false
   if (Array.isArray(payload.sheetNames) && payload.sheetNames.length) {
     sheetNames.value = payload.sheetNames.slice()
@@ -379,11 +387,17 @@ function updateCell(rowId, columnName, newValue) {
   if (!targetRow) return
   pushHistoryState()
   targetRow.values[columnName] = newValue
+  recordStep('update_cell', { rowId, column: columnName, value: newValue })
 }
 
 function setStatus(message, tone = 'info') {
   statusMessage.value = message
   statusTone.value = tone
+}
+
+function recordStep(type, payload) {
+  if (!isRecording.value || isReplaying.value) return
+  recordedSteps.value.push({ type, payload })
 }
 
 function snapshotState() {
@@ -402,6 +416,7 @@ function snapshotState() {
 }
 
 function pushHistoryState(state = null) {
+  if (isReplaying.value) return
   const snapshot = state ?? snapshotState()
   history.past.push(snapshot)
   if (history.past.length > history.limit) {
@@ -790,11 +805,9 @@ function handleSelectAllToggle(columnName, checked) {
   }
 }
 
-async function deleteSelectedColumns() {
-  if (!ensureColumnSelection()) return false
-  const names = getSelectedColumnNames()
-  const confirmed = window.confirm(`Delete the selected column(s)?\n${names.join(', ')}`)
-  if (!confirmed) return false
+async function performColumnDeletion(names, options = {}) {
+  const { showStatus = true, resetSelection = true } = options
+  if (!Array.isArray(names) || !names.length) return false
   const removalSet = new Set(names)
   columns.value = columns.value.filter((column) => !removalSet.has(column.name))
   rows.value = rows.value.map((row) => {
@@ -805,12 +818,52 @@ async function deleteSelectedColumns() {
     return { ...row, values: updated }
   })
   errors.value = errors.value.filter((error) => !removalSet.has(error.column))
-  selectedColumns.value = new Set()
-  lastSelectedIndex.value = -1
+  if (resetSelection) {
+    selectedColumns.value = new Set()
+    lastSelectedIndex.value = -1
+  }
   clearDuplicateFocus()
   pushHistoryState()
   await revalidateData()
-  setStatus(`Deleted ${formatColumnList(names)}.`, 'success')
+  if (showStatus) {
+    setStatus(`Deleted ${formatColumnList(names)}.`, 'success')
+  }
+  return true
+}
+
+async function deleteSelectedColumns() {
+  if (!ensureColumnSelection()) return false
+  const names = getSelectedColumnNames()
+  const confirmed = window.confirm(`Delete the selected column(s)?\n${names.join(', ')}`)
+  if (!confirmed) return false
+  const success = await performColumnDeletion(names)
+  if (success) {
+    recordStep('delete_columns', { columns: names })
+  }
+  return true
+}
+
+async function performRowDeletion(rowIds, options = {}) {
+  const { showStatus = true, resetSelection = true } = options
+  if (!Array.isArray(rowIds) || !rowIds.length) return false
+  const removalSet = new Set(rowIds)
+  const remaining = rows.value.filter((row) => !removalSet.has(row.rowId))
+  rows.value = remaining.map((row, index) => ({
+    rowId: index,
+    values: { ...row.values },
+  }))
+  if (resetSelection) {
+    selectedRows.value = new Set()
+    lastSelectedRowIndex.value = -1
+  }
+  pushHistoryState()
+  await revalidateData()
+  if (showStatus) {
+    setStatus(
+      rowIds.length === 1 ? `Deleted row ${rowIds[0] + 1}.` : `Deleted ${rowIds.length} rows.`,
+      'success',
+    )
+  }
   return true
 }
 
@@ -822,20 +875,10 @@ async function deleteSelectedRows() {
       ? window.confirm(`Delete row ${rowIds[0] + 1}?`)
       : window.confirm(`Delete ${rowIds.length} selected rows?`)
   if (!confirmed) return false
-  const removalSet = new Set(rowIds)
-  const remaining = rows.value.filter((row) => !removalSet.has(row.rowId))
-  rows.value = remaining.map((row, index) => ({
-    rowId: index,
-    values: { ...row.values },
-  }))
-  selectedRows.value = new Set()
-  lastSelectedRowIndex.value = -1
-  pushHistoryState()
-  await revalidateData()
-  setStatus(
-    rowIds.length === 1 ? `Deleted row ${rowIds[0] + 1}.` : `Deleted ${rowIds.length} rows.`,
-    'success',
-  )
+  const success = await performRowDeletion(rowIds)
+  if (success) {
+    recordStep('delete_rows', { rowIds })
+  }
   return true
 }
 
@@ -859,9 +902,14 @@ async function deleteSelection() {
   setStatus('Select at least one column or row first.', 'error')
 }
 
-async function applyToSelectedColumns(transform, messageTemplate) {
-  if (!ensureColumnSelection()) return
-  const names = getSelectedColumnNames()
+async function applyToSelectedColumns(transform, messageTemplate, targetColumns = null) {
+  let names = []
+  if (targetColumns && targetColumns.length) {
+    names = targetColumns
+  } else {
+    if (!ensureColumnSelection()) return null
+    names = getSelectedColumnNames()
+  }
   rows.value = rows.value.map((row) => {
     const updated = { ...row.values }
     names.forEach((name) => {
@@ -872,6 +920,7 @@ async function applyToSelectedColumns(transform, messageTemplate) {
   pushHistoryState()
   await revalidateData()
   setStatus(messageTemplate.replace('{columns}', formatColumnList(names)), 'success')
+  return names
 }
 
 function isColumnSelected(columnName) {
@@ -908,6 +957,7 @@ async function handleRibbonTypeChange(event) {
   } else {
     setStatus(`Reverted ${formatColumnList(names)} to auto detection.`, 'info')
   }
+  recordStep('set_column_type', { columns: names, overrideType: type })
 }
 
 async function handleFormatChange(event) {
@@ -927,9 +977,146 @@ async function handleFormatChange(event) {
   }
   const formatter = formatters[value]
   if (!formatter) return
-  await applyToSelectedColumns(
+  const names = await applyToSelectedColumns(
     (cell) => (typeof cell === 'string' ? formatter(cell) : cell),
     `Applied ${formatLabels[value] || value} format to {columns}.`,
+  )
+  if (names && names.length) {
+    recordStep('format_columns', { columns: names, format: value })
+  }
+}
+
+function startRecording() {
+  recordedSteps.value = []
+  isRecording.value = true
+  setStatus('Macro recording started. Perform your cleaning steps.', 'info')
+}
+
+function stopRecording() {
+  if (!isRecording.value) return
+  isRecording.value = false
+  setStatus('Macro recording stopped. Download the steps to reuse them.', 'info')
+}
+
+function downloadMacro() {
+  if (!hasRecordedSteps.value) {
+    setStatus('Record at least one step before downloading.', 'error')
+    return
+  }
+  const payload = JSON.stringify(recordedSteps.value, null, 2)
+  const blob = new Blob([payload], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  const base = fileName.value ? fileName.value.replace(/\.[^.]+$/, '') : 'cleaning-macro'
+  link.href = url
+  link.download = `${base}-macro.json`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+  setStatus('Downloaded macro steps.', 'success')
+}
+
+async function handleMacroUpload(event) {
+  const [file] = event.target.files || []
+  if (!file) return
+  try {
+    const text = await file.text()
+    const steps = JSON.parse(text)
+    await runMacro(steps)
+  } catch (error) {
+    console.error(error)
+    setStatus('Unable to read macro file. Please upload a valid JSON export.', 'error')
+  } finally {
+    event.target.value = ''
+  }
+}
+
+async function runMacro(steps) {
+  if (!Array.isArray(steps) || !steps.length) {
+    setStatus('Macro file is empty.', 'error')
+    return
+  }
+  if (isRecording.value) {
+    isRecording.value = false
+  }
+  isReplaying.value = true
+  setStatus('Running macro steps...', 'info')
+  try {
+    for (const step of steps) {
+      // eslint-disable-next-line no-await-in-loop
+      await applyMacroStep(step)
+    }
+    setStatus('Macro applied successfully.', 'success')
+  } catch (error) {
+    console.error(error)
+    setStatus(error?.message || 'Macro playback failed.', 'error')
+  } finally {
+    isReplaying.value = false
+  }
+}
+
+async function applyMacroStep(step) {
+  if (!step || !step.type) {
+    throw new Error('Encountered an invalid macro step.')
+  }
+  const payload = step.payload || {}
+  switch (step.type) {
+    case 'update_cell':
+      if (typeof payload.rowId === 'number' && payload.column) {
+        updateCell(payload.rowId, payload.column, payload.value)
+      }
+      break
+    case 'set_column_type':
+      await applyColumnTypeMacro(payload)
+      break
+    case 'format_columns':
+      await applyFormatMacro(payload)
+      break
+    case 'delete_rows':
+      await performRowDeletion(payload.rowIds, { showStatus: false, resetSelection: false })
+      break
+    case 'delete_columns':
+      await performColumnDeletion(payload.columns, { showStatus: false, resetSelection: false })
+      break
+    default:
+      throw new Error(`Unknown macro step: ${step.type}`)
+  }
+}
+
+async function applyColumnTypeMacro(payload) {
+  const { columns: columnNames, overrideType } = payload || {}
+  if (!Array.isArray(columnNames) || !columnNames.length) return
+  columnNames.forEach((name) => {
+    const column = columns.value.find((col) => col.name === name)
+    if (column) {
+      column.overrideType = overrideType ?? null
+    }
+  })
+  pushHistoryState()
+  await revalidateData()
+}
+
+async function applyFormatMacro(payload) {
+  const { columns: columnNames, format } = payload || {}
+  if (!Array.isArray(columnNames) || !columnNames.length || !format) return
+  const formatters = {
+    lowercase: (text) => text.toLowerCase(),
+    uppercase: (text) => text.toUpperCase(),
+    capitalise: (text) =>
+      text
+        .toLowerCase()
+        .split(' ')
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .join(' '),
+    trim: (text) => text.trim(),
+  }
+  const formatter = formatters[format]
+  if (!formatter) return
+  await applyToSelectedColumns(
+    (cell) => (typeof cell === 'string' ? formatter(cell) : cell),
+    `Applied ${formatLabels[format] || format} format to {columns}.`,
+    columnNames,
   )
 }
 </script>
@@ -1047,6 +1234,31 @@ async function handleFormatChange(event) {
               Delete
             </button>
           </div>
+        </div>
+        <div class="macro-controls">
+          <button
+            v-if="!isRecording"
+            class="ghost"
+            type="button"
+            @click="startRecording"
+          >
+            Start recording
+          </button>
+          <button
+            v-else
+            class="ghost ghost--active"
+            type="button"
+            @click="stopRecording"
+          >
+            Stop recording ({{ recordedSteps.length }} steps)
+          </button>
+          <button class="ghost" :disabled="!hasRecordedSteps" type="button" @click="downloadMacro">
+            Download macro
+          </button>
+          <label class="ghost upload-macro">
+            <span>Run macro</span>
+            <input accept=".json" type="file" @change="handleMacroUpload" />
+          </label>
         </div>
         <div class="grid-window">
           <div class="grid-window__controls">

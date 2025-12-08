@@ -52,7 +52,8 @@ Stop the stack with `docker compose down`. These containers are stateless; resta
 2. **Validation & fixing:** Invalid cells are highlighted in red, duplicates in purple. Edit values inline, override column data types, and re-run validation without re-uploading.
 3. **Duplicate management:** Duplicate row groups are listed with one-click removal (keeps the first row and deletes the rest, re-validating afterward).
 4. **Reporting:** Download a fresh Excel workbook with two extra tabs (`Errors`, `Duplicates`) summarizing every issue.
-5. **Cleaning tips:** Sidebar lists additional one-click ideas (normalize casing, trim whitespace, split multi-value cells, validate against dictionaries) as future enhancements.
+5. **Formatting tools:** Ribbon controls cover type overrides, casing fixes, duplicate detection, trailing-space detection, and row/column deletion with multi-select support.
+6. **Macro recorder:** Capture every cleaning action (edits, type overrides, deletions, formatting) as a JSON macro, download it, and replay it later to automate weekly refreshes.
 
 ## API Overview
 
