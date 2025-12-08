@@ -1,4 +1,6 @@
 <script setup>
+import { ref } from 'vue'
+
 const props = defineProps({
   isRecording: { type: Boolean, default: false },
   datasetLoaded: { type: Boolean, default: false },
@@ -8,8 +10,15 @@ const props = defineProps({
 
 const emit = defineEmits(['start', 'stop', 'download', 'upload'])
 
+const fileInputRef = ref(null)
+
 function handleFileChange(event) {
   emit('upload', event)
+}
+
+function triggerMacroUpload() {
+  if (!props.datasetLoaded) return
+  fileInputRef.value?.click()
 }
 </script>
 
@@ -24,10 +33,17 @@ function handleFileChange(event) {
     <button class="ghost" :disabled="!hasRecordedSteps" type="button" @click="emit('download')">
       Download macro
     </button>
-    <button class="ghost upload-macro" :class="{ 'ghost--disabled': !datasetLoaded }">
-      <span>Run macro</span>
-      <input accept=".json" :disabled="!datasetLoaded" type="file" @change="handleFileChange" />
+    <button class="ghost upload-macro" type="button" :disabled="!datasetLoaded" @click="triggerMacroUpload">
+      Run macro
     </button>
+    <input
+      ref="fileInputRef"
+      class="sr-only"
+      accept=".json"
+      type="file"
+      :disabled="!datasetLoaded"
+      @change="handleFileChange"
+    />
   </div>
 </template>
 
