@@ -120,6 +120,7 @@ const filterDrafts = reactive({})
 const filterSearchTerms = reactive({})
 const filterMenuOpen = ref('')
 const recordedSteps = ref([])
+const macroMetadata = ref(null)
 const isRecording = ref(false)
 const isReplaying = ref(false)
 const selectedColumnLabel = computed(() => {
@@ -366,6 +367,7 @@ function applyPayload(payload, resetHistory = false) {
   if (resetHistory) {
     recordedSteps.value = []
     isRecording.value = false
+    macroMetadata.value = null
   }
   showErrorsOnly.value = false
   if (Array.isArray(payload.sheetNames) && payload.sheetNames.length) {
@@ -397,6 +399,15 @@ function setStatus(message, tone = 'info') {
 
 function recordStep(type, payload) {
   if (!isRecording.value || isReplaying.value) return
+  if (!macroMetadata.value) {
+    macroMetadata.value = {
+      workbook: fileName.value || '',
+      sheetName: sheetName.value || '',
+      columnOrder: columns.value.map((column) => column.name),
+      recordedAt: new Date().toISOString(),
+      version: 1,
+    }
+  }
   recordedSteps.value.push({ type, payload })
 }
 
@@ -565,6 +576,7 @@ function applyColumnRename(oldName, newName) {
     selectedColumns.value = updatedSelection
   }
   pushHistoryState()
+  recordStep('rename_column', { from: oldName, to: newName })
 }
 
 async function deleteColumn(columnName) {
@@ -987,9 +999,23 @@ async function handleFormatChange(event) {
 }
 
 function startRecording() {
+  if (!datasetLoaded.value) {
+    setStatus('Upload a workbook and select the correct sheet before recording.', 'error')
+    return
+  }
   recordedSteps.value = []
+  macroMetadata.value = {
+    workbook: fileName.value || '',
+    sheetName: sheetName.value || '',
+    columnOrder: columns.value.map((column) => column.name),
+    recordedAt: new Date().toISOString(),
+    version: 1,
+  }
   isRecording.value = true
-  setStatus('Macro recording started. Perform your cleaning steps.', 'info')
+  setStatus(
+    `Macro recording started for ${macroMetadata.value.sheetName || 'current sheet'}.`,
+    'info',
+  )
 }
 
 function stopRecording() {
@@ -1003,11 +1029,19 @@ function downloadMacro() {
     setStatus('Record at least one step before downloading.', 'error')
     return
   }
-  const payload = JSON.stringify(recordedSteps.value, null, 2)
+  const envelope = {
+    version: 1,
+    workbook: macroMetadata.value?.workbook || fileName.value || '',
+    sheetName: macroMetadata.value?.sheetName || sheetName.value || '',
+    columnOrder: macroMetadata.value?.columnOrder || columns.value.map((column) => column.name),
+    recordedAt: macroMetadata.value?.recordedAt || new Date().toISOString(),
+    steps: recordedSteps.value,
+  }
+  const payload = JSON.stringify(envelope, null, 2)
   const blob = new Blob([payload], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
-  const base = fileName.value ? fileName.value.replace(/\.[^.]+$/, '') : 'cleaning-macro'
+  const base = (fileName.value || 'cleaning-macro').replace(/\.[^.]+$/, '')
   link.href = url
   link.download = `${base}-macro.json`
   document.body.appendChild(link)
@@ -1022,8 +1056,8 @@ async function handleMacroUpload(event) {
   if (!file) return
   try {
     const text = await file.text()
-    const steps = JSON.parse(text)
-    await runMacro(steps)
+    const macroPayload = JSON.parse(text)
+    await runMacro(macroPayload)
   } catch (error) {
     console.error(error)
     setStatus('Unable to read macro file. Please upload a valid JSON export.', 'error')
@@ -1032,10 +1066,41 @@ async function handleMacroUpload(event) {
   }
 }
 
-async function runMacro(steps) {
+async function runMacro(payload) {
+  if (!datasetLoaded.value) {
+    setStatus('Upload the workbook you want to clean before running a macro.', 'error')
+    return
+  }
+  let steps = payload
+  let metadata = null
+  if (!Array.isArray(payload)) {
+    metadata = {
+      workbook: payload.workbook || payload.fileName || '',
+      sheetName: payload.sheetName || '',
+      columnOrder: Array.isArray(payload.columnOrder) ? payload.columnOrder : null,
+    }
+    steps = payload.steps
+  }
   if (!Array.isArray(steps) || !steps.length) {
     setStatus('Macro file is empty.', 'error')
     return
+  }
+  if (metadata) {
+    if (metadata.workbook && fileName.value && metadata.workbook !== fileName.value) {
+      setStatus(
+        `Macro recorded for workbook "${metadata.workbook}". Upload that file to replay the macro.`,
+        'error',
+      )
+      return
+    }
+    if (metadata.sheetName && metadata.sheetName !== sheetName.value) {
+      setStatus(`Macro recorded on sheet "${metadata.sheetName}". Switch to that tab first.`, 'error')
+      return
+    }
+    if (metadata.columnOrder && !columnOrderMatches(metadata.columnOrder)) {
+      setStatus('Column layout changed since recording. Re-record the macro.', 'error')
+      return
+    }
   }
   if (isRecording.value) {
     isRecording.value = false
@@ -1072,6 +1137,9 @@ async function applyMacroStep(step) {
       break
     case 'format_columns':
       await applyFormatMacro(payload)
+      break
+    case 'rename_column':
+      applyColumnRenameMacro(payload)
       break
     case 'delete_rows':
       await performRowDeletion(payload.rowIds, { showStatus: false, resetSelection: false })
@@ -1118,6 +1186,21 @@ async function applyFormatMacro(payload) {
     `Applied ${formatLabels[format] || format} format to {columns}.`,
     columnNames,
   )
+}
+
+function applyColumnRenameMacro(payload) {
+  const { from, to } = payload || {}
+  if (!from || !to || from === to) return
+  const column = columns.value.find((col) => col.name === from)
+  if (!column) return
+  applyColumnRename(from, to)
+}
+
+function columnOrderMatches(order) {
+  if (!Array.isArray(order) || !order.length) return true
+  const currentOrder = columns.value.map((column) => column.name)
+  if (order.length !== currentOrder.length) return false
+  return order.every((name, index) => name === currentOrder[index])
 }
 </script>
 
@@ -1240,6 +1323,7 @@ async function applyFormatMacro(payload) {
             v-if="!isRecording"
             class="ghost"
             type="button"
+            :disabled="!datasetLoaded"
             @click="startRecording"
           >
             Start recording
@@ -1255,9 +1339,9 @@ async function applyFormatMacro(payload) {
           <button class="ghost" :disabled="!hasRecordedSteps" type="button" @click="downloadMacro">
             Download macro
           </button>
-          <label class="ghost upload-macro">
+          <label class="ghost upload-macro" :class="{ 'ghost--disabled': !datasetLoaded }">
             <span>Run macro</span>
-            <input accept=".json" type="file" @change="handleMacroUpload" />
+            <input accept=".json" :disabled="!datasetLoaded" type="file" @change="handleMacroUpload" />
           </label>
         </div>
         <div class="grid-window">

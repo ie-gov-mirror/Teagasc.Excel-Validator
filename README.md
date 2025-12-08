@@ -53,7 +53,7 @@ Stop the stack with `docker compose down`. These containers are stateless; resta
 3. **Duplicate management:** Duplicate row groups are listed with one-click removal (keeps the first row and deletes the rest, re-validating afterward).
 4. **Reporting:** Download a fresh Excel workbook with two extra tabs (`Errors`, `Duplicates`) summarizing every issue.
 5. **Formatting tools:** Ribbon controls cover type overrides, casing fixes, duplicate detection, trailing-space detection, and row/column deletion with multi-select support.
-6. **Macro recorder:** Capture every cleaning action (edits, type overrides, deletions, formatting) as a JSON macro, download it, and replay it later to automate weekly refreshes.
+6. **Macro recorder:** Capture every cleaning action (edits, renames, type overrides, deletions, formatting) as a JSON macro tied to a specific workbook + sheet, download it, and replay it later to automate weekly refreshes safely.
 
 ## API Overview
 

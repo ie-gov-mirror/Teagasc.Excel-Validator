@@ -299,6 +299,12 @@ button.ghost {
   color: #111827;
 }
 
+.ghost--disabled,
+.ghost:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .ribbon {
   display: flex;
   align-items: center;
