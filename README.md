@@ -28,6 +28,7 @@ npm run dev -- --host
 ```
 
 Vite proxies `/api/*` calls to `http://localhost:8000`, so keep the FastAPI server running while developing the UI.
+> **Node requirement:** Vite 7 now expects Node.js 20.19+ (or 22.12+). Upgrade Node if you see the warning during `npm run build`.
 
 ## Docker Deployment
 
@@ -54,6 +55,22 @@ Stop the stack with `docker compose down`. These containers are stateless; resta
 4. **Reporting:** Download a fresh Excel workbook with two extra tabs (`Errors`, `Duplicates`) summarizing every issue.
 5. **Formatting tools:** Ribbon controls cover type overrides, casing fixes, duplicate detection, trailing-space detection, and row/column deletion with multi-select support.
 6. **Macro recorder:** Capture every cleaning action (edits, renames, type overrides, deletions, formatting) as a JSON macro tied to a specific workbook + sheet, download it, and replay it later to automate weekly refreshes safely.
+
+## Performance Tuning
+
+- **Virtualized grid:** The main table now renders ~40 visible rows instead of every cell, keeping scroll + selection snappy even for 2k×150 sheets.
+- **Debounced validation + worker offload:** Serializing the grid for `/api/validate` happens inside a web worker and is deferred while you keep typing, then flushed a few hundred milliseconds after you pause.
+- **Diff-based history:** Manual edits no longer snapshot the entire workbook—undo/redo stores only the edited cell diff, so memory stays flat.
+- **Compressed payloads:** FastAPI responds with `ORJSONResponse` + gzip and drops massive duplicate-group payloads unless you really need them (you can still compute scoped duplicates from the ribbon).
+
+## Stress Testing
+
+1. Generate a workbook sized for your scenario:
+   ```bash
+   python scripts/synthetic_workbook.py --rows 2000 --columns 150 --output artifacts/stress-2k.xlsx
+   ```
+2. Follow the scenarios in [`scripts/perf-suite.md`](scripts/perf-suite.md) to profile upload, ribbon actions, manual edits, and macro replay using the new console perf markers plus backend timing logs.
+3. Record findings in `artifacts/perf-runs.md` (gitignored) so we can compare commits over time.
 
 ## API Overview
 

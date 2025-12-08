@@ -12,6 +12,7 @@ from openpyxl.styles import PatternFill
 
 TYPE_PRIORITY = ["integer", "float", "boolean", "date", "string"]
 ALLOWED_TYPES = set(TYPE_PRIORITY)
+MAX_DUPLICATE_GROUPS_IN_PAYLOAD = 500
 
 
 @dataclass
@@ -80,14 +81,14 @@ def process_uploaded_file(file_bytes: bytes, filename: str) -> Tuple[SessionData
         sheet_name=sheet_name,
         sheet_names=sheet_names,
     )
-    payload = {
-        "columns": column_info,
-        "rows": rows,
-        "errors": errors,
-        "duplicateGroups": duplicate_groups,
-        "sheetName": sheet_name,
-        "sheetNames": sheet_names,
-    }
+    payload = build_frontend_payload(
+        column_info,
+        rows,
+        errors,
+        duplicate_groups,
+        sheet_name,
+        sheet_names,
+    )
     return session, payload
 
 
@@ -151,14 +152,14 @@ def revalidate(
     session.errors = errors
     session.duplicate_groups = duplicate_groups
     session.detected_types = expected_types.copy()
-    payload = {
-        "columns": session.column_info,
-        "rows": rows,
-        "errors": errors,
-        "duplicateGroups": duplicate_groups,
-        "sheetName": session.sheet_name,
-        "sheetNames": session.sheet_names,
-    }
+    payload = build_frontend_payload(
+        session.column_info,
+        rows,
+        errors,
+        duplicate_groups,
+        session.sheet_name,
+        session.sheet_names,
+    )
     return payload
 
 
@@ -315,6 +316,28 @@ def identify_duplicates(rows: List[Dict[str, Any]], columns: List[str]) -> List[
         key = tuple(_coerce_duplicate_value(row["values"].get(column)) for column in columns)
         seen.setdefault(key, []).append(row["rowId"])
     return [group for group in seen.values() if len(group) > 1]
+
+
+def build_frontend_payload(
+    columns: List[Dict[str, Any]],
+    rows: List[Dict[str, Any]],
+    errors: List[Dict[str, Any]],
+    duplicate_groups: List[List[int]],
+    sheet_name: str,
+    sheet_names: List[str],
+) -> Dict[str, Any]:
+    duplicate_count = len(duplicate_groups)
+    include_groups = duplicate_count <= MAX_DUPLICATE_GROUPS_IN_PAYLOAD
+    return {
+        "columns": columns,
+        "rows": rows,
+        "errors": errors,
+        "duplicateGroups": duplicate_groups if include_groups else [],
+        "duplicateGroupCount": duplicate_count,
+        "duplicateGroupsDeferred": not include_groups,
+        "sheetName": sheet_name,
+        "sheetNames": sheet_names,
+    }
 
 
 def _normalize_cell_value(value: Any) -> Any:

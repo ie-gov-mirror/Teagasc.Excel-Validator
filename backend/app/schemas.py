@@ -29,6 +29,8 @@ class UploadResponse(BaseModel):
     rows: List[RowPayload]
     errors: List[CellError]
     duplicateGroups: List[List[int]]
+    duplicateGroupCount: int = 0
+    duplicateGroupsDeferred: bool = False
     sheetName: Optional[str] = None
     sheetNames: List[str] = Field(default_factory=list)
 

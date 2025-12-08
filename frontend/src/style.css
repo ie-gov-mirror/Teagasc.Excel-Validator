@@ -436,6 +436,13 @@ button.ghost {
   border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
+.virtual-spacer td {
+  padding: 0 !important;
+  border: none !important;
+  height: 0;
+  background: transparent !important;
+}
+
 table {
   width: max-content;
   min-width: 600px;

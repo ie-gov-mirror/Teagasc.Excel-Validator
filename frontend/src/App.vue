@@ -1,9 +1,18 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { removeDuplicateRows, switchSheet, uploadWorkbook, validateWorkbook } from './services/api'
+import { buildValidationPayload } from './workers/validationClient'
+import UploadZone from './components/UploadZone.vue'
+import StatusPanel from './components/StatusPanel.vue'
+import RibbonTools from './components/RibbonTools.vue'
+import MacroControls from './components/MacroControls.vue'
+import GridWindow from './components/GridWindow.vue'
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? '/api'
 const fileInput = ref(null)
+const assignFileInputRef = (el) => {
+  fileInput.value = el
+}
 const sessionId = ref('')
 const fileName = ref('')
 const sheetNames = ref([])
@@ -12,6 +21,7 @@ const columns = ref([])
 const rows = ref([])
 const errors = ref([])
 const duplicateGroups = ref([])
+const duplicateGroupCount = ref(0)
 const dragActive = ref(false)
 const statusMessage = ref('Upload an Excel workbook to begin validating.')
 const statusTone = ref('info')
@@ -20,8 +30,11 @@ const isValidating = ref(false)
 const history = reactive({
   past: [],
   future: [],
-  limit: 5,
+  limit: 20,
 })
+const VALIDATION_DEBOUNCE_MS = 400
+let validationTimer = null
+let validationQueuedAfterRun = false
 
 const typeOptions = [
   { value: 'decimal', label: 'Decimal number', base: 'float' },
@@ -49,6 +62,42 @@ const formatLabels = {
   uppercase: 'uppercase',
   capitalise: 'capitalized',
   trim: 'trimmed',
+}
+const hasPerformanceAPI = typeof performance !== 'undefined'
+function now() {
+  return hasPerformanceAPI ? performance.now() : Date.now()
+}
+function startInteraction(name) {
+  return {
+    name,
+    startedAt: now(),
+  }
+}
+function endInteraction(marker, meta = null) {
+  if (!marker) return
+  const duration = now() - marker.startedAt
+  const payload = {
+    ...meta,
+    duration: Number(duration.toFixed(1)),
+  }
+  // eslint-disable-next-line no-console
+  console.debug(`[perf] ${marker.name}`, payload)
+}
+async function profileAsync(name, task, metaFactory = null) {
+  const marker = startInteraction(name)
+  try {
+    return await task()
+  } finally {
+    endInteraction(marker, typeof metaFactory === 'function' ? metaFactory() : metaFactory)
+  }
+}
+function profileSync(name, task, metaFactory = null) {
+  const marker = startInteraction(name)
+  try {
+    return task()
+  } finally {
+    endInteraction(marker, typeof metaFactory === 'function' ? metaFactory() : metaFactory)
+  }
 }
 const hasSession = computed(() => !!sessionId.value)
 const datasetLoaded = computed(() => rows.value.length > 0)
@@ -100,13 +149,19 @@ const overrides = computed(() => {
 })
 const stats = computed(() => ({
   errors: errors.value.length,
-  duplicates: duplicateGroups.value.length,
+  duplicates: duplicateGroupCount.value,
   rows: filteredRows.value.length,
   columns: columns.value.length,
 }))
 const editingColumn = ref('')
 const editingValue = ref('')
+const updateEditingValue = (value) => {
+  editingValue.value = value
+}
 const headerInputRef = ref(null)
+const assignHeaderInputRef = (el) => {
+  headerInputRef.value = el
+}
 const focusedDuplicateRows = ref(new Set())
 const focusedDuplicateGroups = ref([])
 const selectedColumns = ref(new Set())
@@ -135,7 +190,7 @@ const selectedColumnLabel = computed(() => {
 })
 const hasSelectedColumns = computed(() => selectedColumns.value.size > 0)
 const hasSelectedRows = computed(() => selectedRows.value.size > 0)
-const canUndo = computed(() => history.past.length > 1)
+const canUndo = computed(() => history.past.length > 0)
 const canRedo = computed(() => history.future.length > 0)
 const hasMultipleSheets = computed(() => sheetNames.value.length > 1)
 const hasRecordedSteps = computed(() => recordedSteps.value.length > 0)
@@ -194,6 +249,7 @@ async function handleFileInput(event) {
 }
 
 async function processFile(file) {
+  const marker = startInteraction('uploadWorkbook')
   try {
     isUploading.value = true
     setStatus(`Uploading ${file.name}...`, 'info')
@@ -207,6 +263,11 @@ async function processFile(file) {
     setStatus(error.message || 'Upload failed', 'error')
   } finally {
     isUploading.value = false
+    endInteraction(marker, {
+      rows: rows.value.length,
+      columns: columns.value.length,
+      sheet: sheetName.value || '',
+    })
   }
 }
 
@@ -226,22 +287,44 @@ async function handleSheetChange(event) {
 
 async function revalidateData() {
   if (!sessionId.value) return
-  try {
-    isValidating.value = true
-    setStatus('Re-validating grid...', 'info')
-    const payload = await validateWorkbook(
-      sessionId.value,
-      serializeRows(rows.value),
-      overrides.value,
-      columns.value,
-    )
-    applyPayload(payload)
-    setStatus('Validation updated. Download a report or continue fixing cells.', 'success')
-  } catch (error) {
-    console.error(error)
-    setStatus(error.message || 'Validation failed', 'error')
-  } finally {
-    isValidating.value = false
+  if (validationTimer) {
+    clearTimeout(validationTimer)
+    validationTimer = null
+  }
+  await profileAsync(
+    'revalidateData',
+    async () => {
+      try {
+        isValidating.value = true
+        setStatus('Re-validating grid...', 'info')
+        const preparedPayload = await buildValidationPayload(rows.value, columns.value)
+        const payload = await validateWorkbook(
+          sessionId.value,
+          preparedPayload.rows,
+          overrides.value,
+          preparedPayload.columns,
+        )
+        applyPayload(payload)
+        setStatus('Validation updated. Download a report or continue fixing cells.', 'success')
+      } catch (error) {
+        console.error(error)
+        setStatus(error.message || 'Validation failed', 'error')
+        throw error
+      } finally {
+        isValidating.value = false
+      }
+    },
+    () => ({
+      rows: rows.value.length,
+      columns: columns.value.length,
+      overrides: Object.keys(overrides.value || {}).length,
+    }),
+  )
+  if (validationQueuedAfterRun) {
+    validationQueuedAfterRun = false
+    Promise.resolve().then(() => {
+      revalidateData()
+    })
   }
 }
 
@@ -254,9 +337,10 @@ async function removeDuplicates(group) {
   }
   try {
     setStatus('Removing selected duplicates...', 'info')
+    const beforeState = snapshotState()
     const payload = await removeDuplicateRows(sessionId.value, toRemove)
     applyPayload(payload)
-    pushHistoryState()
+    pushSnapshotHistory(beforeState)
     setStatus('Duplicates removed. Re-run validation to confirm clean data.', 'success')
   } catch (error) {
     console.error(error)
@@ -356,6 +440,11 @@ function applyPayload(payload, resetHistory = false) {
   }))
   errors.value = payload.errors || []
   duplicateGroups.value = payload.duplicateGroups || []
+  if (typeof payload.duplicateGroupCount === 'number') {
+    duplicateGroupCount.value = payload.duplicateGroupCount
+  } else {
+    duplicateGroupCount.value = duplicateGroups.value.length
+  }
   clearDuplicateFocus()
   selectedColumns.value = new Set()
   lastSelectedIndex.value = -1
@@ -379,7 +468,7 @@ function applyPayload(payload, resetHistory = false) {
     [sheetName.value] = sheetNames.value
   }
   if (resetHistory) {
-    history.past.splice(0, history.past.length, snapshotState())
+    history.past.splice(0, history.past.length)
     history.future.splice(0, history.future.length)
   }
 }
@@ -387,14 +476,21 @@ function applyPayload(payload, resetHistory = false) {
 function updateCell(rowId, columnName, newValue) {
   const targetRow = rows.value.find((row) => row.rowId === rowId)
   if (!targetRow) return
-  pushHistoryState()
+  const previousValue = targetRow.values[columnName]
+  pushCellHistory(rowId, columnName, previousValue, newValue)
   targetRow.values[columnName] = newValue
   recordStep('update_cell', { rowId, column: columnName, value: newValue })
+  queueValidation('cell-edit')
 }
 
 function setStatus(message, tone = 'info') {
   statusMessage.value = message
   statusTone.value = tone
+}
+
+function normalizeOverrideValue(typeValue) {
+  if (!typeValue) return null
+  return getBaseType(typeValue)
 }
 
 function recordStep(type, payload) {
@@ -409,6 +505,21 @@ function recordStep(type, payload) {
     }
   }
   recordedSteps.value.push({ type, payload })
+}
+
+function queueValidation(reason = 'auto') {
+  if (!sessionId.value) return
+  if (validationTimer) {
+    clearTimeout(validationTimer)
+  }
+  validationTimer = setTimeout(() => {
+    validationTimer = null
+    if (isValidating.value) {
+      validationQueuedAfterRun = true
+      return
+    }
+    revalidateData()
+  }, VALIDATION_DEBOUNCE_MS)
 }
 
 function snapshotState() {
@@ -426,10 +537,28 @@ function snapshotState() {
   }
 }
 
-function pushHistoryState(state = null) {
-  if (isReplaying.value) return
-  const snapshot = state ?? snapshotState()
-  history.past.push(snapshot)
+function pushSnapshotHistory(beforeState) {
+  if (isReplaying.value || !beforeState) return
+  pushHistoryEntry({
+    kind: 'snapshot',
+    before: beforeState,
+    after: snapshotState(),
+  })
+}
+
+function pushCellHistory(rowId, columnName, beforeValue, afterValue) {
+  if (isReplaying.value || beforeValue === afterValue) return
+  pushHistoryEntry({
+    kind: 'cell',
+    rowId,
+    column: columnName,
+    before: beforeValue,
+    after: afterValue,
+  })
+}
+
+function pushHistoryEntry(entry) {
+  history.past.push(entry)
   if (history.past.length > history.limit) {
     history.past.shift()
   }
@@ -458,14 +587,13 @@ function restoreState(state) {
 }
 
 function undo() {
-  if (history.past.length <= 1) {
+  if (!history.past.length) {
     setStatus('Nothing to undo.', 'info')
     return
   }
-  const current = history.past.pop()
-  history.future.push(current)
-  const previous = history.past[history.past.length - 1]
-  restoreState(previous)
+  const entry = history.past.pop()
+  applyHistoryEntry(entry, 'undo')
+  history.future.push(entry)
   setStatus('Undid last change.', 'info')
 }
 
@@ -474,10 +602,29 @@ function redo() {
     setStatus('Nothing to redo.', 'info')
     return
   }
-  const next = history.future.pop()
-  history.past.push(next)
-  restoreState(next)
+  const entry = history.future.pop()
+  applyHistoryEntry(entry, 'redo')
+  history.past.push(entry)
   setStatus('Redid change.', 'info')
+}
+
+function applyHistoryEntry(entry, direction) {
+  if (!entry) return
+  switch (entry.kind) {
+    case 'snapshot':
+      restoreState(direction === 'undo' ? entry.before : entry.after)
+      break
+    case 'cell': {
+      const targetRow = rows.value.find((row) => row.rowId === entry.rowId)
+      if (!targetRow) return
+      const nextValue = direction === 'undo' ? entry.before : entry.after
+      targetRow.values[entry.column] = nextValue
+      queueValidation('history')
+      break
+    }
+    default:
+      break
+  }
 }
 
 function getBaseType(typeValue) {
@@ -557,6 +704,7 @@ function applyColumnRename(oldName, newName) {
     setStatus('A column with that name already exists.', 'error')
     return
   }
+  const beforeState = snapshotState()
   column.name = newName
   rows.value = rows.value.map((row) => {
     const value = row.values[oldName]
@@ -575,7 +723,7 @@ function applyColumnRename(oldName, newName) {
     updatedSelection.add(newName)
     selectedColumns.value = updatedSelection
   }
-  pushHistoryState()
+  pushSnapshotHistory(beforeState)
   recordStep('rename_column', { from: oldName, to: newName })
 }
 
@@ -583,6 +731,7 @@ async function deleteColumn(columnName) {
   if (!columns.value.length) return
   const confirmed = window.confirm(`Delete column "${columnName}"?`)
   if (!confirmed) return
+  const beforeState = snapshotState()
   columns.value = columns.value.filter((column) => column.name !== columnName)
   rows.value = rows.value.map((row) => {
     const updated = { ...row.values }
@@ -598,8 +747,8 @@ async function deleteColumn(columnName) {
       lastSelectedIndex.value = -1
     }
   }
-  pushHistoryState()
   await revalidateData()
+  pushSnapshotHistory(beforeState)
   setStatus(`Column "${columnName}" deleted.`, 'success')
 }
 
@@ -639,43 +788,52 @@ function highlightColumnsDuplicates(columnNames) {
 }
 
 function selectColumn(columnName, event) {
-  if (editingColumn.value) return
-  const index = columns.value.findIndex((column) => column.name === columnName)
-  if (index === -1) return
-  const ctrl = event?.ctrlKey || event?.metaKey
-  const shift = event?.shiftKey
-  let nextSelection = new Set(selectedColumns.value)
-  if (shift && lastSelectedIndex.value !== -1) {
-    const start = Math.min(lastSelectedIndex.value, index)
-    const end = Math.max(lastSelectedIndex.value, index)
-    nextSelection = new Set()
-    for (let i = start; i <= end; i += 1) {
-      const targetColumn = columns.value[i]
-      if (targetColumn) {
-        nextSelection.add(targetColumn.name)
+  profileSync(
+    'grid:selectColumn',
+    () => {
+      if (editingColumn.value) return
+      const index = columns.value.findIndex((column) => column.name === columnName)
+      if (index === -1) return
+      const ctrl = event?.ctrlKey || event?.metaKey
+      const shift = event?.shiftKey
+      let nextSelection = new Set(selectedColumns.value)
+      if (shift && lastSelectedIndex.value !== -1) {
+        const start = Math.min(lastSelectedIndex.value, index)
+        const end = Math.max(lastSelectedIndex.value, index)
+        nextSelection = new Set()
+        for (let i = start; i <= end; i += 1) {
+          const targetColumn = columns.value[i]
+          if (targetColumn) {
+            nextSelection.add(targetColumn.name)
+          }
+        }
+      } else if (ctrl) {
+        if (nextSelection.has(columnName)) {
+          nextSelection.delete(columnName)
+        } else {
+          nextSelection.add(columnName)
+        }
+        lastSelectedIndex.value = index
+      } else {
+        nextSelection = new Set([columnName])
+        lastSelectedIndex.value = index
       }
-    }
-  } else if (ctrl) {
-    if (nextSelection.has(columnName)) {
-      nextSelection.delete(columnName)
-    } else {
-      nextSelection.add(columnName)
-    }
-    lastSelectedIndex.value = index
-  } else {
-    nextSelection = new Set([columnName])
-    lastSelectedIndex.value = index
-  }
-  selectedColumns.value = nextSelection
-  if (!nextSelection.size) {
-    lastSelectedIndex.value = -1
-  }
-  if (!ctrl && !shift) {
-    clearDuplicateFocus()
-  }
-  if (!selectedColumns.value.size) {
-    clearDuplicateFocus()
-  }
+      selectedColumns.value = nextSelection
+      if (!nextSelection.size) {
+        lastSelectedIndex.value = -1
+      }
+      if (!ctrl && !shift) {
+        clearDuplicateFocus()
+      }
+      if (!selectedColumns.value.size) {
+        clearDuplicateFocus()
+      }
+    },
+    () => ({
+      selection: selectedColumns.value.size,
+      column: columnName,
+    }),
+  )
 }
 
 function toggleFilterMenu(columnName) {
@@ -704,6 +862,10 @@ function getColumnUniqueValues(columnName) {
     }
   })
   return Array.from(values).sort((a, b) => a.localeCompare(b))
+}
+
+function setFilterSearchTerm(columnName, value) {
+  filterSearchTerms[columnName] = value
 }
 
 function toggleFilterValue(columnName, value, checked) {
@@ -739,37 +901,46 @@ function clearFilter(columnName) {
 }
 
 function selectRow(rowId, event) {
-  const visibleRows = filteredRows.value
-  const index = visibleRows.findIndex((row) => row.rowId === rowId)
-  if (index === -1) return
-  const ctrl = event?.ctrlKey || event?.metaKey
-  const shift = event?.shiftKey
-  let nextSelection = new Set(selectedRows.value)
-  if (shift && lastSelectedRowIndex.value !== -1) {
-    const start = Math.min(lastSelectedRowIndex.value, index)
-    const end = Math.max(lastSelectedRowIndex.value, index)
-    nextSelection = new Set()
-    for (let i = start; i <= end; i += 1) {
-      const targetRow = visibleRows[i]
-      if (targetRow) {
-        nextSelection.add(targetRow.rowId)
+  profileSync(
+    'grid:selectRow',
+    () => {
+      const visibleRows = filteredRows.value
+      const index = visibleRows.findIndex((row) => row.rowId === rowId)
+      if (index === -1) return
+      const ctrl = event?.ctrlKey || event?.metaKey
+      const shift = event?.shiftKey
+      let nextSelection = new Set(selectedRows.value)
+      if (shift && lastSelectedRowIndex.value !== -1) {
+        const start = Math.min(lastSelectedRowIndex.value, index)
+        const end = Math.max(lastSelectedRowIndex.value, index)
+        nextSelection = new Set()
+        for (let i = start; i <= end; i += 1) {
+          const targetRow = visibleRows[i]
+          if (targetRow) {
+            nextSelection.add(targetRow.rowId)
+          }
+        }
+      } else if (ctrl) {
+        if (nextSelection.has(rowId)) {
+          nextSelection.delete(rowId)
+        } else {
+          nextSelection.add(rowId)
+        }
+        lastSelectedRowIndex.value = index
+      } else {
+        nextSelection = new Set([rowId])
+        lastSelectedRowIndex.value = index
       }
-    }
-  } else if (ctrl) {
-    if (nextSelection.has(rowId)) {
-      nextSelection.delete(rowId)
-    } else {
-      nextSelection.add(rowId)
-    }
-    lastSelectedRowIndex.value = index
-  } else {
-    nextSelection = new Set([rowId])
-    lastSelectedRowIndex.value = index
-  }
-  selectedRows.value = nextSelection
-  if (!nextSelection.size) {
-    lastSelectedRowIndex.value = -1
-  }
+      selectedRows.value = nextSelection
+      if (!nextSelection.size) {
+        lastSelectedRowIndex.value = -1
+      }
+    },
+    () => ({
+      selection: selectedRows.value.size,
+      row: rowId,
+    }),
+  )
 }
 
 function ensureColumnSelection() {
@@ -820,6 +991,7 @@ function handleSelectAllToggle(columnName, checked) {
 async function performColumnDeletion(names, options = {}) {
   const { showStatus = true, resetSelection = true } = options
   if (!Array.isArray(names) || !names.length) return false
+  const beforeState = snapshotState()
   const removalSet = new Set(names)
   columns.value = columns.value.filter((column) => !removalSet.has(column.name))
   rows.value = rows.value.map((row) => {
@@ -835,8 +1007,8 @@ async function performColumnDeletion(names, options = {}) {
     lastSelectedIndex.value = -1
   }
   clearDuplicateFocus()
-  pushHistoryState()
   await revalidateData()
+  pushSnapshotHistory(beforeState)
   if (showStatus) {
     setStatus(`Deleted ${formatColumnList(names)}.`, 'success')
   }
@@ -858,6 +1030,7 @@ async function deleteSelectedColumns() {
 async function performRowDeletion(rowIds, options = {}) {
   const { showStatus = true, resetSelection = true } = options
   if (!Array.isArray(rowIds) || !rowIds.length) return false
+  const beforeState = snapshotState()
   const removalSet = new Set(rowIds)
   const remaining = rows.value.filter((row) => !removalSet.has(row.rowId))
   rows.value = remaining.map((row, index) => ({
@@ -868,8 +1041,8 @@ async function performRowDeletion(rowIds, options = {}) {
     selectedRows.value = new Set()
     lastSelectedRowIndex.value = -1
   }
-  pushHistoryState()
   await revalidateData()
+  pushSnapshotHistory(beforeState)
   if (showStatus) {
     setStatus(
       rowIds.length === 1 ? `Deleted row ${rowIds[0] + 1}.` : `Deleted ${rowIds.length} rows.`,
@@ -922,6 +1095,7 @@ async function applyToSelectedColumns(transform, messageTemplate, targetColumns 
     if (!ensureColumnSelection()) return null
     names = getSelectedColumnNames()
   }
+  const beforeState = snapshotState()
   rows.value = rows.value.map((row) => {
     const updated = { ...row.values }
     names.forEach((name) => {
@@ -929,8 +1103,8 @@ async function applyToSelectedColumns(transform, messageTemplate, targetColumns 
     })
     return { ...row, values: updated }
   })
-  pushHistoryState()
   await revalidateData()
+  pushSnapshotHistory(beforeState)
   setStatus(messageTemplate.replace('{columns}', formatColumnList(names)), 'success')
   return names
 }
@@ -946,13 +1120,14 @@ function isRowSelected(rowId) {
 function setSelectedColumnsType(type) {
   if (!ensureColumnSelection()) return null
   const names = getSelectedColumnNames()
+  const beforeState = snapshotState()
   names.forEach((name) => {
     const column = columns.value.find((col) => col.name === name)
     if (column) {
       column.overrideType = type
     }
   })
-  pushHistoryState()
+  pushSnapshotHistory(beforeState)
   return names
 }
 
@@ -960,42 +1135,64 @@ async function handleRibbonTypeChange(event) {
   const value = event.target.value
   event.target.value = ''
   if (!value) return
-  const type = value === 'auto' ? null : value
-  const names = setSelectedColumnsType(type)
-  if (!names) return
-  await revalidateData()
-  if (type) {
-    setStatus(`Set ${formatColumnList(names)} to ${getTypeLabel(type)}.`, 'info')
-  } else {
-    setStatus(`Reverted ${formatColumnList(names)} to auto detection.`, 'info')
-  }
-  recordStep('set_column_type', { columns: names, overrideType: type })
+  const normalized = value === 'auto' ? null : normalizeOverrideValue(value)
+  await profileAsync(
+    'ribbon:setType',
+    async () => {
+      const names = setSelectedColumnsType(normalized)
+      if (!names) return
+      await revalidateData()
+      if (normalized) {
+        setStatus(`Set ${formatColumnList(names)} to ${getTypeLabel(normalized)}.`, 'info')
+      } else {
+        setStatus(`Reverted ${formatColumnList(names)} to auto detection.`, 'info')
+      }
+      recordStep('set_column_type', {
+        columns: names,
+        overrideType: normalized,
+        selection: value,
+      })
+    },
+    () => ({
+      selection: selectedColumns.value.size,
+      type: value,
+    }),
+  )
 }
 
 async function handleFormatChange(event) {
   const value = event.target.value
   event.target.value = ''
   if (!value) return
-  const formatters = {
-    lowercase: (text) => text.toLowerCase(),
-    uppercase: (text) => text.toUpperCase(),
-    capitalise: (text) =>
-      text
-        .toLowerCase()
-        .split(' ')
-        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-        .join(' '),
-    trim: (text) => text.trim(),
-  }
-  const formatter = formatters[value]
-  if (!formatter) return
-  const names = await applyToSelectedColumns(
-    (cell) => (typeof cell === 'string' ? formatter(cell) : cell),
-    `Applied ${formatLabels[value] || value} format to {columns}.`,
+  await profileAsync(
+    'ribbon:format',
+    async () => {
+      const formatters = {
+        lowercase: (text) => text.toLowerCase(),
+        uppercase: (text) => text.toUpperCase(),
+        capitalise: (text) =>
+          text
+            .toLowerCase()
+            .split(' ')
+            .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+            .join(' '),
+        trim: (text) => text.trim(),
+      }
+      const formatter = formatters[value]
+      if (!formatter) return
+      const names = await applyToSelectedColumns(
+        (cell) => (typeof cell === 'string' ? formatter(cell) : cell),
+        `Applied ${formatLabels[value] || value} format to {columns}.`,
+      )
+      if (names && names.length) {
+        recordStep('format_columns', { columns: names, format: value, selection: value })
+      }
+    },
+    () => ({
+      selection: selectedColumns.value.size,
+      format: value,
+    }),
   )
-  if (names && names.length) {
-    recordStep('format_columns', { columns: names, format: value })
-  }
 }
 
 function startRecording() {
@@ -1155,14 +1352,16 @@ async function applyMacroStep(step) {
 async function applyColumnTypeMacro(payload) {
   const { columns: columnNames, overrideType } = payload || {}
   if (!Array.isArray(columnNames) || !columnNames.length) return
+  const normalized = normalizeOverrideValue(overrideType)
+  const beforeState = snapshotState()
   columnNames.forEach((name) => {
     const column = columns.value.find((col) => col.name === name)
     if (column) {
-      column.overrideType = overrideType ?? null
+      column.overrideType = normalized ?? null
     }
   })
-  pushHistoryState()
   await revalidateData()
+  pushSnapshotHistory(beforeState)
 }
 
 async function applyFormatMacro(payload) {
@@ -1230,255 +1429,88 @@ function columnOrderMatches(order) {
       </div>
     </header>
 
-    <section class="upload-zone glass-panel" :class="{ 'upload-zone--active': dragActive }" v-on="uploadZoneHandlers" @click="openFileDialog">
-      <input ref="fileInput" class="sr-only" type="file" accept=".xls,.xlsx,.xlsm,.csv" @change="handleFileInput" />
-      <p class="upload-title">{{ hasSession ? 'Upload a new workbook' : 'Drop your Excel workbook' }}</p>
-      <p class="upload-subtitle">
-        Drag and drop Excel sheet or click to browse. All files are stores locally in your browser.
-      </p>
-      <button class="primary" :disabled="isUploading" type="button">{{ isUploading ? 'Uploading...' : 'Select File' }}</button>
-      <p v-if="fileName" class="file-name">Current file: {{ fileName }}</p>
-      <div v-if="sheetNames.length" class="sheet-switcher" @click.stop>
-        <label for="sheet-select" @click.stop>Sheet:</label>
-        <select id="sheet-select" :value="sheetName" @click.stop @change="handleSheetChange">
-          <option v-for="name in sheetNames" :key="name" :value="name">
-            {{ name }}
-          </option>
-        </select>
-      </div>
-    </section>
+    <UploadZone
+      :drag-active="dragActive"
+      :handlers="uploadZoneHandlers"
+      :is-uploading="isUploading"
+      :file-name="fileName"
+      :sheet-names="sheetNames"
+      :sheet-name="sheetName"
+      :has-session="hasSession"
+      :file-input-ref="assignFileInputRef"
+      @open-dialog="openFileDialog"
+      @file-change="handleFileInput"
+      @sheet-change="handleSheetChange"
+    />
 
     <section v-if="datasetLoaded" class="layout">
       <div class="grid-panel glass-panel">
-        <div class="status" :data-tone="statusTone">
-          <span>{{ statusMessage }}</span>
-          <div class="status-actions">
-            <button class="ghost" :disabled="!sessionId" type="button" @click="triggerReportDownload">
-              Download error report
-            </button>
-            <button class="ghost" :disabled="!sessionId" type="button" @click="triggerEditedSheetDownload">
-              Export edited sheet
-            </button>
-          </div>
-        </div>
-
-
-        <div class="ribbon glass-panel">
-          
-          <div class="ribbon-info">
-            <div class="ribbon-actions ribbon-actions--top">
-            <button class="ghost icon-button" :disabled="!canUndo" type="button" @click="undo" title="Undo">
-              ↺
-            </button>
-            <button class="ghost icon-button" :disabled="!canRedo" type="button" @click="redo" title="Redo">
-              ↻
-            </button>
-            
-          </div>
-            <p>Selected columns:</p>
-            <strong>{{ selectedColumnLabel }}</strong>
-          </div>
-          <div class="ribbon-actions">
-            <select class="ribbon-select" :disabled="!hasSelectedColumns" @change="handleRibbonTypeChange">
-              <option value="">Set data type</option>
-              <option value="auto">Auto detect</option>
-              <option v-for="option in typeOptions" :key="option.value" :value="option.value">
-                {{ option.label }}
-              </option>
-            </select>
-            <select class="ribbon-select" :disabled="!hasSelectedColumns" @change="handleFormatChange">
-              <option value="">Format</option>
-              <option value="lowercase">lowercase</option>
-              <option value="uppercase">UPPERCASE</option>
-              <option value="capitalise">Capitalise Each Word</option>
-              <option value="trim">Trim</option>
-            </select>
-            <button class="ghost" :disabled="!hasSelectedColumns" type="button" @click="checkSelectedColumnsDuplicates">
-              Check duplicates
-            </button>
-            <button class="ghost" :disabled="!sessionId" type="button" @click="detectTrailingSpaces">
-              Detect trailing spaces
-            </button>
-            <button
-              class="ghost"
-              :class="{ 'ghost--active': showErrorsOnly }"
-              :disabled="!errors.length"
-              type="button"
-              @click="toggleErrorFilter"
-            >
-              {{ showErrorsOnly ? 'Show all rows' : 'Only errors' }}
-            </button>
-            <button
-              class="danger"
-              :disabled="!hasSelectedColumns && !hasSelectedRows"
-              type="button"
-              @click="deleteSelection"
-            >
-              Delete
-            </button>
-          </div>
-        </div>
-        <div class="macro-controls">
-          <button
-            v-if="!isRecording"
-            class="ghost"
-            type="button"
-            :disabled="!datasetLoaded"
-            @click="startRecording"
-          >
-            Start recording
-          </button>
-          <button
-            v-else
-            class="ghost ghost--active"
-            type="button"
-            @click="stopRecording"
-          >
-            Stop recording ({{ recordedSteps.length }} steps)
-          </button>
-          <button class="ghost" :disabled="!hasRecordedSteps" type="button" @click="downloadMacro">
-            Download macro
-          </button>
-          <label class="ghost upload-macro" :class="{ 'ghost--disabled': !datasetLoaded }">
-            <span>Run macro</span>
-            <input accept=".json" :disabled="!datasetLoaded" type="file" @change="handleMacroUpload" />
-          </label>
-        </div>
-        <div class="grid-window">
-          <div class="grid-window__controls">
-            
-          </div>
-          <div class="grid-window__body">
-            <div class="table-wrapper grid-window__scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th
-                      v-for="column in columns"
-                      :key="column.name"
-                      :class="{ 'column-selected': isColumnSelected(column.name) }"
-                      @click="selectColumn(column.name, $event)"
-                    >
-                      <div class="header-cell">
-                        <div class="header-cell__titles">
-                          <template v-if="editingColumn === column.name">
-                            <input
-                              ref="headerInputRef"
-                              v-model="editingValue"
-                              class="header-input"
-                              type="text"
-                              @click.stop
-                              @blur="finishColumnRename(true)"
-                              @keydown.enter.prevent="finishColumnRename(true)"
-                              @keydown.esc.prevent="finishColumnRename(false)"
-                            />
-                          </template>
-                          <template v-else>
-                            <span
-                              class="header-cell__title"
-                              :class="{ 'header-cell__title--selected': isColumnSelected(column.name) }"
-                              @dblclick.stop="startColumnRename(column.name)"
-                            >
-                              {{ column.name }}
-                            </span>
-                          </template>
-                          <small>Type: {{ getTypeLabel(column.overrideType || column.detectedType) }}</small>
-                        </div>
-                        <button
-                          class="header-filter"
-                          type="button"
-                          title="Filter column"
-                          @click.stop="toggleFilterMenu(column.name)"
-                        >
-                          ▾
-                        </button>
-                        <div v-if="filterMenuOpen === column.name" class="filter-popover">
-                          <div class="filter-search">
-                            <input
-                              class="filter-input"
-                              type="text"
-                              placeholder="Search values"
-                              :value="filterSearchTerms[column.name] || ''"
-                              @input="filterSearchTerms[column.name] = $event.target.value"
-                            />
-                            <button
-                              class="filter-clear"
-                              type="button"
-                              @click.stop="filterSearchTerms[column.name] = ''"
-                            >
-                              ×
-                            </button>
-                          </div>
-                          <div class="filter-values">
-                            <div class="filter-values-inner">
-                              <label class="filter-value filter-select-all">
-                                <input
-                                  type="checkbox"
-                                  :checked="isSelectAllChecked(column.name)"
-                                  @change="handleSelectAllToggle(column.name, $event.target.checked)"
-                                />
-                                <span>Select all</span>
-                              </label>
-                              <label
-                                v-for="value in getColumnUniqueValues(column.name)"
-                                :key="value"
-                                class="filter-value"
-                              >
-                                <input
-                                  type="checkbox"
-                                  :checked="getFilterDraft(column.name).has(value)"
-                                  @change="toggleFilterValue(column.name, value, $event.target.checked)"
-                                />
-                                <span>{{ value }}</span>
-                              </label>
-                            </div>
-                          </div>
-                          <div class="filter-actions">
-                            <button class="filter-apply" type="button" @click.stop="applyFilter(column.name)">
-                              Apply
-                            </button>
-                            <button class="filter-clear" type="button" @click.stop="clearFilter(column.name)">
-                              Clear
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </th>
-                  </tr>
-                </thead>
-              <tbody>
-                <tr
-                  v-for="row in filteredRows"
-                  :key="row.rowId"
-                  :class="{
-                    'row-duplicate': duplicateRowIds.has(row.rowId),
-                    'row-focus': focusedDuplicateRows.has(row.rowId),
-                    'row-selected': isRowSelected(row.rowId),
-                  }"
-                >
-                  <td
-                    class="index"
-                    :class="{ 'index-selected': isRowSelected(row.rowId) }"
-                    @click="selectRow(row.rowId, $event)"
-                  >
-                    <span>{{ row.rowId + 1 }}</span>
-                  </td>
-                    <td v-for="column in columns" :key="column.name">
-                      <input
-                        class="cell-input"
-                        :class="cellClass(row.rowId, column.name)"
-                        :value="row.values[column.name] ?? ''"
-                        type="text"
-                        @input="updateCell(row.rowId, column.name, $event.target.value)"
-                      />
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <StatusPanel
+          :status-message="statusMessage"
+          :status-tone="statusTone"
+          :has-session="!!sessionId"
+          @download-report="triggerReportDownload"
+          @export-edited="triggerEditedSheetDownload"
+        />
+        <RibbonTools
+          :type-options="typeOptions"
+          :has-selected-columns="hasSelectedColumns"
+          :has-selected-rows="hasSelectedRows"
+          :can-undo="canUndo"
+          :can-redo="canRedo"
+          :show-errors-only="showErrorsOnly"
+          :errors-length="errors.length"
+          :selected-column-label="selectedColumnLabel"
+          :can-detect-trailing="!!sessionId"
+          @undo="undo"
+          @redo="redo"
+          @type-change="handleRibbonTypeChange"
+          @format-change="handleFormatChange"
+          @check-duplicates="checkSelectedColumnsDuplicates"
+          @detect-trailing="detectTrailingSpaces"
+          @toggle-errors="toggleErrorFilter"
+          @delete-selection="deleteSelection"
+        />
+        <MacroControls
+          :is-recording="isRecording"
+          :dataset-loaded="datasetLoaded"
+          :recorded-steps-length="recordedSteps.length"
+          :has-recorded-steps="hasRecordedSteps"
+          @start="startRecording"
+          @stop="stopRecording"
+          @download="downloadMacro"
+          @upload="handleMacroUpload"
+        />
+        <GridWindow
+          :columns="columns"
+          :filtered-rows="filteredRows"
+          :duplicate-row-ids="duplicateRowIds"
+          :focused-duplicate-rows="focusedDuplicateRows"
+          :is-row-selected="isRowSelected"
+          :is-column-selected="isColumnSelected"
+          :select-row="selectRow"
+          :select-column="selectColumn"
+          :editing-column="editingColumn"
+          :editing-value="editingValue"
+          :assign-header-input-ref="assignHeaderInputRef"
+          :update-editing-value="updateEditingValue"
+          :start-column-rename="startColumnRename"
+          :finish-column-rename="finishColumnRename"
+          :get-type-label="getTypeLabel"
+          :filter-menu-open="filterMenuOpen"
+          :toggle-filter-menu="toggleFilterMenu"
+          :filter-search-terms="filterSearchTerms"
+          :set-filter-search-term="setFilterSearchTerm"
+          :get-filter-draft="getFilterDraft"
+          :get-column-unique-values="getColumnUniqueValues"
+          :is-select-all-checked="isSelectAllChecked"
+          :handle-select-all-toggle="handleSelectAllToggle"
+          :toggle-filter-value="toggleFilterValue"
+          :apply-filter="applyFilter"
+          :clear-filter="clearFilter"
+          :cell-class="cellClass"
+          :update-cell="updateCell"
+        />
       </div>
     </section>
   </div>
