@@ -29,7 +29,7 @@ export async function uploadWorkbook(file) {
   )
 }
 
-export async function validateWorkbook(sessionId, rows, columnTypes, columns) {
+export async function validateWorkbook(sessionId, rows, rowsDelta, columnTypes, columns) {
   return handleResponse(
     fetch(`${API_BASE}/validate`, {
       method: 'POST',
@@ -37,6 +37,7 @@ export async function validateWorkbook(sessionId, rows, columnTypes, columns) {
       body: JSON.stringify({
         sessionId,
         rows,
+        rowsDelta,
         columnTypes,
         columns,
       }),

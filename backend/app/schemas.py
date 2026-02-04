@@ -37,7 +37,8 @@ class UploadResponse(BaseModel):
 
 class ValidateRequest(BaseModel):
     sessionId: str
-    rows: List[RowPayload]
+    rows: List[RowPayload] = Field(default_factory=list)
+    rowsDelta: List[RowPayload] = Field(default_factory=list)
     columnTypes: Dict[str, str] = Field(default_factory=dict)
     columns: List[ColumnInfo] = Field(default_factory=list)
 

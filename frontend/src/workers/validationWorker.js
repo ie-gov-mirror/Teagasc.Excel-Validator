@@ -7,16 +7,22 @@ const cloneRows = (rows = []) =>
 const cloneColumns = (columns = []) => columns.map((column) => ({ ...(column || {}) }))
 
 self.onmessage = (event) => {
-  const { id, action, rows, columns, sanitized } = event.data || {}
+  const { id, action, rows, columns, dirtyRowIds, forceFull } = event.data || {}
   if (action !== 'buildPayload') {
     return
   }
-  const payload = sanitized
-    ? { rows, columns }
-    : {
-        rows: cloneRows(rows),
-        columns: cloneColumns(columns),
-      }
+  const payload = {
+    rows: [],
+    rowsDelta: [],
+    columns: cloneColumns(columns),
+  }
+  const dirtySet = new Set(dirtyRowIds || [])
+  if (forceFull || !dirtySet.size) {
+    payload.rows = cloneRows(rows)
+  } else {
+    const selected = rows.filter((row, index) => dirtySet.has(typeof row?.rowId === 'number' ? row.rowId : index))
+    payload.rowsDelta = cloneRows(selected)
+  }
   self.postMessage({ id, payload })
 }
 

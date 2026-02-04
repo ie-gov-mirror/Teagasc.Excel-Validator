@@ -1,6 +1,6 @@
 # Excel Checker MVP
 
-Browser-based spreadsheet validator that lets analysts upload Excel workbooks, auto-detect column data types, highlight invalid cells, resolve duplicate rows, and export a focused error report. The app intentionally avoids persistence—refreshing the page clears every upload.
+Browser-based spreadsheet validator that lets analysts upload Excel workbooks, auto-detect column data types, highlight invalid cells, resolve duplicate rows, and export a focused error report. Session data is stored server-side with a TTL; refreshing the page clears the client state while the server cache expires automatically.
 
 ## Tech Stack
 
@@ -45,7 +45,47 @@ docker compose up -d
 - To customize the API base path during the frontend image build, pass `--build-arg VITE_API_BASE=<value>` to the `docker compose build` command.
 - Resource reservations/limits are included in `docker-compose.yml` to guarantee the backend gets at least 2 vCPUs/2 GB RAM (up to 4/4 GB) and the frontend gets 1 vCPU/1 GB (up to 2/2 GB). Adjust those values if your on-prem host has different capacity.
 
-Stop the stack with `docker compose down`. These containers are stateless; restarting the stack clears every uploaded session exactly like the browser app.
+Stop the stack with `docker compose down`. Sessions are cached server-side with a TTL; restart behavior depends on whether you persist `/app/data` with a volume.
+
+## On-Prem Nginx Deployment (Linux)
+
+Use this path if your server already runs Nginx and you want a systemd-managed API plus static frontend assets.
+
+1. Install system dependencies (Python 3.11+, Node.js 20.19+ or 22.12+, and Nginx).
+2. Clone and build:
+   ```bash
+   git clone <repo-url> /opt/excel-checker
+   cd /opt/excel-checker/backend
+   python -m venv .venv
+   . .venv/bin/activate
+   pip install -r requirements.txt
+   cd /opt/excel-checker/frontend
+   npm install
+   npm run build
+   sudo mkdir -p /var/www/excel-checker
+   sudo rsync -a dist/ /var/www/excel-checker/
+   ```
+3. Configure backend environment:
+   ```bash
+   sudo mkdir -p /etc/excel-checker
+   sudo cp /opt/excel-checker/deploy/backend.env.example /etc/excel-checker/backend.env
+   sudo nano /etc/excel-checker/backend.env
+   ```
+4. Install and start the systemd service:
+   ```bash
+   sudo cp /opt/excel-checker/deploy/systemd/excel-checker-backend.service /etc/systemd/system/
+   sudo useradd --system --home /opt/excel-checker --shell /usr/sbin/nologin excel-checker || true
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now excel-checker-backend
+   ```
+5. Configure Nginx:
+   ```bash
+   sudo cp /opt/excel-checker/deploy/nginx/excel-checker.conf /etc/nginx/sites-available/excel-checker.conf
+   sudo ln -sf /etc/nginx/sites-available/excel-checker.conf /etc/nginx/sites-enabled/excel-checker.conf
+   sudo nginx -t
+   sudo systemctl reload nginx
+   ```
+6. Verify: open `http://<server-host>` and confirm uploads + validation work.
 
 ## Core Features
 
@@ -81,7 +121,7 @@ Stop the stack with `docker compose down`. These containers are stateless; resta
 | `/api/duplicates/remove` | `POST` | Removes given row IDs (keeps the first one in each selected group) and re-validates. |
 | `/api/report/{sessionId}` | `GET` | Streams an Excel report with invalid cells highlighted and summaries. |
 
-All endpoints keep session data in-memory only.
+Session data is stored in memory and (by default) persisted to disk with a TTL. Tune `SESSION_TTL_SECONDS`, `SESSION_STORE_MODE`, and `SESSION_STORE_DIR` via environment variables.
 
 ## Testing
 

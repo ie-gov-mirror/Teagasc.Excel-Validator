@@ -1,0 +1,18 @@
+[Unit]
+Description=Excel Checker API
+After=network.target
+
+[Service]
+Type=simple
+User=excel-checker
+Group=excel-checker
+WorkingDirectory=/opt/excel-checker/backend
+EnvironmentFile=/etc/excel-checker/backend.env
+StateDirectory=excel-checker
+RuntimeDirectory=excel-checker
+ExecStart=/opt/excel-checker/backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -35,6 +35,8 @@ const history = reactive({
 const VALIDATION_DEBOUNCE_MS = 400
 let validationTimer = null
 let validationQueuedAfterRun = false
+let uploadRequestId = 0
+let sheetRequestId = 0
 
 const typeOptions = [
   { value: 'decimal', label: 'Decimal number', base: 'float' },
@@ -169,10 +171,20 @@ const lastSelectedIndex = ref(-1)
 const selectedRows = ref(new Set())
 const lastSelectedRowIndex = ref(-1)
 const cellWarnings = ref([])
+const cellWarningSet = computed(() => {
+  const set = new Set()
+  cellWarnings.value.forEach((warning) => {
+    set.add(`${warning.rowId}::${warning.column}`)
+  })
+  return set
+})
+const dirtyRowIds = ref(new Set())
+const forceFullValidation = ref(false)
 const showErrorsOnly = ref(false)
 const columnFilters = reactive({})
 const filterDrafts = reactive({})
 const filterSearchTerms = reactive({})
+const columnValueCache = reactive({})
 const filterMenuOpen = ref('')
 const recordedSteps = ref([])
 const macroMetadata = ref(null)
@@ -250,13 +262,17 @@ async function handleFileInput(event) {
 
 async function processFile(file) {
   const marker = startInteraction('uploadWorkbook')
+  const requestId = ++uploadRequestId
   try {
     isUploading.value = true
     setStatus(`Uploading ${file.name}...`, 'info')
     const payload = await uploadWorkbook(file)
+    if (requestId !== uploadRequestId) return
     fileName.value = file.name
     sessionId.value = payload.sessionId
-    applyPayload(payload, true)
+    applyPayload(payload, { resetHistory: true })
+    dirtyRowIds.value = new Set()
+    forceFullValidation.value = false
     setStatus('Upload complete. Review highlighted cells or adjust column types.', 'success')
   } catch (error) {
     console.error(error)
@@ -274,10 +290,14 @@ async function processFile(file) {
 async function handleSheetChange(event) {
   const nextSheet = event.target.value
   if (!sessionId.value || !nextSheet || nextSheet === sheetName.value) return
+  const requestId = ++sheetRequestId
   try {
     setStatus(`Loading sheet "${nextSheet}"...`, 'info')
     const payload = await switchSheet(sessionId.value, nextSheet)
-    applyPayload(payload, true)
+    if (requestId !== sheetRequestId) return
+    applyPayload(payload, { resetHistory: true })
+    dirtyRowIds.value = new Set()
+    forceFullValidation.value = false
     setStatus(`Loaded sheet "${nextSheet}".`, 'success')
   } catch (error) {
     console.error(error)
@@ -297,14 +317,20 @@ async function revalidateData() {
       try {
         isValidating.value = true
         setStatus('Re-validating grid...', 'info')
-        const preparedPayload = await buildValidationPayload(rows.value, columns.value)
+        const preparedPayload = await buildValidationPayload(rows.value, columns.value, {
+          dirtyRowIds: dirtyRowIds.value,
+          forceFull: forceFullValidation.value,
+        })
         const payload = await validateWorkbook(
           sessionId.value,
           preparedPayload.rows,
+          preparedPayload.rowsDelta,
           overrides.value,
           preparedPayload.columns,
         )
-        applyPayload(payload)
+        applyPayload(payload, { preserveUI: true })
+        dirtyRowIds.value = new Set()
+        forceFullValidation.value = false
         setStatus('Validation updated. Download a report or continue fixing cells.', 'success')
       } catch (error) {
         console.error(error)
@@ -340,6 +366,8 @@ async function removeDuplicates(group) {
     const beforeState = snapshotState()
     const payload = await removeDuplicateRows(sessionId.value, toRemove)
     applyPayload(payload)
+    dirtyRowIds.value = new Set()
+    forceFullValidation.value = false
     pushSnapshotHistory(beforeState)
     setStatus('Duplicates removed. Re-run validation to confirm clean data.', 'success')
   } catch (error) {
@@ -414,7 +442,10 @@ function detectTrailingSpaces() {
   const offenders = []
   rows.value.forEach((row, rowIndex) => {
     Object.entries(row.values).forEach(([column, value]) => {
-      if (typeof value === 'string' && value !== value.trim()) {
+      if (typeof value !== 'string') return
+      const trimmed = value.trim()
+      if (!trimmed) return
+      if (value !== trimmed) {
         offenders.push({ rowId: row.rowId ?? rowIndex, column })
       }
     })
@@ -432,12 +463,21 @@ function detectTrailingSpaces() {
   cellWarnings.value = offenders
 }
 
-function applyPayload(payload, resetHistory = false) {
+function applyPayload(payload, options = {}) {
+  const { resetHistory = false, preserveUI = false } = options
+  const previousSelectedColumns = preserveUI ? new Set(selectedColumns.value) : new Set()
+  const previousSelectedRows = preserveUI ? new Set(selectedRows.value) : new Set()
+  const previousWarnings = preserveUI ? cellWarnings.value.map((warning) => ({ ...warning })) : []
+  const previousFilters = preserveUI
+    ? Object.fromEntries(Object.entries(columnFilters).map(([key, value]) => [key, new Set(value)]))
+    : {}
+  const previousFilterSearch = preserveUI ? { ...filterSearchTerms } : {}
   columns.value = (payload.columns || []).map((column) => ({ ...column }))
   rows.value = (payload.rows || []).map((row, index) => ({
     rowId: row.rowId ?? index,
     values: { ...row.values },
   }))
+  invalidateColumnValueCache()
   errors.value = payload.errors || []
   duplicateGroups.value = payload.duplicateGroups || []
   if (typeof payload.duplicateGroupCount === 'number') {
@@ -446,13 +486,39 @@ function applyPayload(payload, resetHistory = false) {
     duplicateGroupCount.value = duplicateGroups.value.length
   }
   clearDuplicateFocus()
-  selectedColumns.value = new Set()
-  lastSelectedIndex.value = -1
-  selectedRows.value = new Set()
-  lastSelectedRowIndex.value = -1
-  cellWarnings.value = []
-  Object.keys(columnFilters).forEach((key) => delete columnFilters[key])
-  filterMenuOpen.value = ''
+  if (preserveUI) {
+    const columnNameSet = new Set(columns.value.map((column) => column.name))
+    const rowIdSet = new Set(rows.value.map((row) => row.rowId))
+    selectedColumns.value = new Set(Array.from(previousSelectedColumns).filter((name) => columnNameSet.has(name)))
+    selectedRows.value = new Set(Array.from(previousSelectedRows).filter((rowId) => rowIdSet.has(rowId)))
+    lastSelectedIndex.value = -1
+    lastSelectedRowIndex.value = -1
+    cellWarnings.value = previousWarnings
+    Object.keys(columnFilters).forEach((key) => delete columnFilters[key])
+    Object.entries(previousFilters).forEach(([key, value]) => {
+      if (columnNameSet.has(key)) {
+        columnFilters[key] = new Set(value)
+      }
+    })
+    Object.keys(filterSearchTerms).forEach((key) => delete filterSearchTerms[key])
+    Object.entries(previousFilterSearch).forEach(([key, value]) => {
+      if (columnNameSet.has(key)) {
+        filterSearchTerms[key] = value
+      }
+    })
+    Object.keys(filterDrafts).forEach((key) => delete filterDrafts[key])
+    filterMenuOpen.value = ''
+  } else {
+    selectedColumns.value = new Set()
+    lastSelectedIndex.value = -1
+    selectedRows.value = new Set()
+    lastSelectedRowIndex.value = -1
+    cellWarnings.value = []
+    Object.keys(columnFilters).forEach((key) => delete columnFilters[key])
+    Object.keys(filterDrafts).forEach((key) => delete filterDrafts[key])
+    Object.keys(filterSearchTerms).forEach((key) => delete filterSearchTerms[key])
+    filterMenuOpen.value = ''
+  }
   if (resetHistory) {
     recordedSteps.value = []
     isRecording.value = false
@@ -479,6 +545,8 @@ function updateCell(rowId, columnName, newValue) {
   const previousValue = targetRow.values[columnName]
   pushCellHistory(rowId, columnName, previousValue, newValue)
   targetRow.values[columnName] = newValue
+  dirtyRowIds.value.add(rowId)
+  invalidateColumnValueCache(columnName)
   recordStep('update_cell', { rowId, column: columnName, value: newValue })
   queueValidation('cell-edit')
 }
@@ -507,8 +575,12 @@ function recordStep(type, payload) {
   recordedSteps.value.push({ type, payload })
 }
 
-function queueValidation(reason = 'auto') {
+function queueValidation(reason = 'auto', options = {}) {
+  const { full = false } = options
   if (!sessionId.value) return
+  if (full) {
+    forceFullValidation.value = true
+  }
   if (validationTimer) {
     clearTimeout(validationTimer)
   }
@@ -520,6 +592,11 @@ function queueValidation(reason = 'auto') {
     }
     revalidateData()
   }, VALIDATION_DEBOUNCE_MS)
+}
+
+function requestFullValidation() {
+  forceFullValidation.value = true
+  dirtyRowIds.value = new Set()
 }
 
 function snapshotState() {
@@ -619,6 +696,8 @@ function applyHistoryEntry(entry, direction) {
       if (!targetRow) return
       const nextValue = direction === 'undo' ? entry.before : entry.after
       targetRow.values[entry.column] = nextValue
+      dirtyRowIds.value.add(entry.rowId)
+      invalidateColumnValueCache(entry.column)
       queueValidation('history')
       break
     }
@@ -668,7 +747,7 @@ function cellClass(rowId, columnName) {
   if (selectedColumns.value.has(columnName)) {
     classes.push('cell-selected-column')
   }
-  if (cellWarnings.value.some((warning) => warning.rowId === rowId && warning.column === columnName)) {
+  if (cellWarningSet.value.has(`${rowId}::${columnName}`)) {
     classes.push('cell-warning')
   }
   return classes.join(' ')
@@ -717,12 +796,31 @@ function applyColumnRename(oldName, newName) {
     error.column === oldName ? { ...error, column: newName } : error,
   )
   duplicateGroups.value = duplicateGroups.value.map((group) => [...group])
+  if (columnFilters[oldName]) {
+    columnFilters[newName] = new Set(columnFilters[oldName])
+    delete columnFilters[oldName]
+  }
+  if (filterDrafts[oldName]) {
+    filterDrafts[newName] = new Set(filterDrafts[oldName])
+    delete filterDrafts[oldName]
+  }
+  if (filterSearchTerms[oldName]) {
+    filterSearchTerms[newName] = filterSearchTerms[oldName]
+    delete filterSearchTerms[oldName]
+  }
+  if (filterMenuOpen.value === oldName) {
+    filterMenuOpen.value = newName
+  }
+  invalidateColumnValueCache(oldName)
+  invalidateColumnValueCache(newName)
   if (selectedColumns.value.has(oldName)) {
     const updatedSelection = new Set(selectedColumns.value)
     updatedSelection.delete(oldName)
     updatedSelection.add(newName)
     selectedColumns.value = updatedSelection
   }
+  requestFullValidation()
+  queueValidation('rename-column', { full: true })
   pushSnapshotHistory(beforeState)
   recordStep('rename_column', { from: oldName, to: newName })
 }
@@ -738,6 +836,7 @@ async function deleteColumn(columnName) {
     delete updated[columnName]
     return { ...row, values: updated }
   })
+  invalidateColumnValueCache()
   errors.value = errors.value.filter((error) => error.column !== columnName)
   if (selectedColumns.value.has(columnName)) {
     const updatedSelection = new Set(selectedColumns.value)
@@ -747,6 +846,7 @@ async function deleteColumn(columnName) {
       lastSelectedIndex.value = -1
     }
   }
+  requestFullValidation()
   await revalidateData()
   pushSnapshotHistory(beforeState)
   setStatus(`Column "${columnName}" deleted.`, 'success')
@@ -765,7 +865,9 @@ function highlightColumnsDuplicates(columnNames) {
     const valueMap = new Map()
     rows.value.forEach((row) => {
       const value = row.values[columnName]
-      const key = value ?? '__undefined__'
+      if (value === undefined || value === null) return
+      if (typeof value === 'string' && !value.trim()) return
+      const key = typeof value === 'string' ? value.trim() : value
       if (!valueMap.has(key)) {
         valueMap.set(key, [])
       }
@@ -850,18 +952,31 @@ function toggleFilterMenu(columnName) {
   filterMenuOpen.value = columnName
 }
 
+function invalidateColumnValueCache(columnName = null) {
+  if (columnName) {
+    delete columnValueCache[columnName]
+    return
+  }
+  Object.keys(columnValueCache).forEach((key) => delete columnValueCache[key])
+}
+
 function getColumnUniqueValues(columnName) {
   const search = (filterSearchTerms[columnName] || '').trim().toLowerCase()
-  const values = new Set()
-  rows.value.forEach((row) => {
-    const value = row.values[columnName]
-    if (value === undefined || value === null) return
-    const text = value.toString()
-    if (!search || text.toLowerCase().includes(search)) {
+  if (!columnValueCache[columnName]) {
+    const values = new Set()
+    rows.value.forEach((row) => {
+      const value = row.values[columnName]
+      if (value === undefined || value === null) return
+      const text = value.toString()
       values.add(text)
-    }
-  })
-  return Array.from(values).sort((a, b) => a.localeCompare(b))
+    })
+    columnValueCache[columnName] = Array.from(values).sort((a, b) => a.localeCompare(b))
+  }
+  const cachedValues = columnValueCache[columnName] || []
+  if (!search) {
+    return cachedValues
+  }
+  return cachedValues.filter((value) => value.toLowerCase().includes(search))
 }
 
 function setFilterSearchTerm(columnName, value) {
@@ -1001,12 +1116,14 @@ async function performColumnDeletion(names, options = {}) {
     })
     return { ...row, values: updated }
   })
+  invalidateColumnValueCache()
   errors.value = errors.value.filter((error) => !removalSet.has(error.column))
   if (resetSelection) {
     selectedColumns.value = new Set()
     lastSelectedIndex.value = -1
   }
   clearDuplicateFocus()
+  requestFullValidation()
   await revalidateData()
   pushSnapshotHistory(beforeState)
   if (showStatus) {
@@ -1037,10 +1154,12 @@ async function performRowDeletion(rowIds, options = {}) {
     rowId: index,
     values: { ...row.values },
   }))
+  invalidateColumnValueCache()
   if (resetSelection) {
     selectedRows.value = new Set()
     lastSelectedRowIndex.value = -1
   }
+  requestFullValidation()
   await revalidateData()
   pushSnapshotHistory(beforeState)
   if (showStatus) {
@@ -1103,6 +1222,8 @@ async function applyToSelectedColumns(transform, messageTemplate, targetColumns 
     })
     return { ...row, values: updated }
   })
+  names.forEach((name) => invalidateColumnValueCache(name))
+  requestFullValidation()
   await revalidateData()
   pushSnapshotHistory(beforeState)
   setStatus(messageTemplate.replace('{columns}', formatColumnList(names)), 'success')
@@ -1141,6 +1262,7 @@ async function handleRibbonTypeChange(event) {
     async () => {
       const names = setSelectedColumnsType(normalized)
       if (!names) return
+      requestFullValidation()
       await revalidateData()
       if (normalized) {
         setStatus(`Set ${formatColumnList(names)} to ${getTypeLabel(normalized)}.`, 'info')
@@ -1360,6 +1482,7 @@ async function applyColumnTypeMacro(payload) {
       column.overrideType = normalized ?? null
     }
   })
+  requestFullValidation()
   await revalidateData()
   pushSnapshotHistory(beforeState)
 }

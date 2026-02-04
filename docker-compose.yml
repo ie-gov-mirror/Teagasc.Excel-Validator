@@ -5,8 +5,17 @@ services:
     build:
       context: ./backend
     container_name: excel-checker-backend
+    environment:
+      CORS_ALLOW_ORIGINS: http://localhost:5173
+      CORS_ALLOW_CREDENTIALS: "false"
+      SESSION_STORE_MODE: filesystem
+      SESSION_STORE_DIR: /app/data/sessions
+      SESSION_TTL_SECONDS: "3600"
+      MAX_UPLOAD_BYTES: "26214400"
     ports:
       - "9533:8000"
+    volumes:
+      - backend-data:/app/data
     deploy:
       resources:
         reservations:
@@ -36,4 +45,7 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  backend-data:
 

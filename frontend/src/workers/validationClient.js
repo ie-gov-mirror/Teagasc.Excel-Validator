@@ -40,14 +40,28 @@ function handleError(error) {
   }
 }
 
-export function buildValidationPayload(rows, columns) {
+function buildPayloadSync(rows, columns, dirtyRowIds, forceFull) {
   const payload = {
-    rows: cloneRows(rows),
+    rows: [],
+    rowsDelta: [],
     columns: cloneColumns(columns),
   }
+  if (forceFull || !dirtyRowIds.length) {
+    payload.rows = cloneRows(rows)
+  } else {
+    const dirtySet = new Set(dirtyRowIds)
+    const selected = rows.filter((row, index) => dirtySet.has(typeof row?.rowId === 'number' ? row.rowId : index))
+    payload.rowsDelta = cloneRows(selected)
+  }
+  return payload
+}
+
+export function buildValidationPayload(rows, columns, options = {}) {
+  const dirtyRowIds = Array.from(options.dirtyRowIds || [])
+  const forceFull = !!options.forceFull
   const worker = ensureWorker()
   if (!worker) {
-    return Promise.resolve(payload)
+    return Promise.resolve(buildPayloadSync(rows, columns, dirtyRowIds, forceFull))
   }
   return new Promise((resolve, reject) => {
     const id = ++messageId
@@ -56,17 +70,18 @@ export function buildValidationPayload(rows, columns) {
       worker.postMessage({
         id,
         action: 'buildPayload',
-        rows: payload.rows,
-        columns: payload.columns,
-        sanitized: true,
+        rows,
+        columns,
+        dirtyRowIds,
+        forceFull,
       })
     } catch (error) {
       pending.delete(id)
-      if (import.meta?.env?.DEV) {
-        // eslint-disable-next-line no-console
-        console.warn('[worker] Falling back after postMessage failure', error)
-      }
-      resolve(payload)
+        if (import.meta?.env?.DEV) {
+          // eslint-disable-next-line no-console
+          console.warn('[worker] Falling back after postMessage failure', error)
+        }
+      resolve(buildPayloadSync(rows, columns, dirtyRowIds, forceFull))
     }
   })
 }

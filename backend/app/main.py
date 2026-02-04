@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from typing import Any, Callable, Dict
 
@@ -17,6 +18,7 @@ from .schemas import (
     ValidateResponse,
 )
 from .services.excel_service import (
+    apply_row_deltas,
     build_frontend_payload,
     generate_error_report,
     generate_error_report_from_rows,
@@ -43,20 +45,44 @@ def log_timing(label: str, started_at: float, extra: Dict[str, Any] | None = Non
 
 app = FastAPI(title="Excel Checker API", version="0.1.0", default_response_class=ORJSONResponse)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+raw_origins = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
+if raw_origins:
+    allowed_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
+else:
+    allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+allow_credentials = os.getenv("CORS_ALLOW_CREDENTIALS", "false").lower() in {"1", "true", "yes"}
+if allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=allow_credentials,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+UPLOAD_CHUNK_BYTES = int(os.getenv("UPLOAD_CHUNK_BYTES", str(1024 * 1024)))
+
+
+async def read_upload_bytes(upload_file: UploadFile, max_bytes: int) -> bytes:
+    total = 0
+    chunks = []
+    while True:
+        chunk = await upload_file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded file is too large.")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.post("/api/upload", response_model=UploadResponse)
 async def upload_excel(file: UploadFile = File(...)) -> Any:
     started_at = time.perf_counter()
-    file_bytes = await file.read()
+    file_bytes = await read_upload_bytes(file, MAX_UPLOAD_BYTES)
     try:
         session, payload = process_uploaded_file(file_bytes, file.filename)
     except ValueError as exc:
@@ -83,7 +109,15 @@ async def validate_excel(payload: ValidateRequest) -> Any:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Session not found") from exc
     rows = [row.dict() for row in payload.rows]
+    delta_rows = [row.dict() for row in payload.rowsDelta]
     columns_payload = [column.dict() for column in payload.columns]
+    if rows:
+        session.rows = rows
+    if delta_rows:
+        rows = apply_row_deltas(session.rows, delta_rows)
+        session.rows = rows
+    if not rows:
+        rows = session.rows
     result = revalidate(session, rows, payload.columnTypes, columns_payload)
     session_store.update(payload.sessionId, session)
     result["sessionId"] = payload.sessionId
